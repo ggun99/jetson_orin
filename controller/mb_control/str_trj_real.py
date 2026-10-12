@@ -2,7 +2,7 @@
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import PoseStamped, Pose
 from std_msgs.msg import Bool, Int32
 import time
 
@@ -11,7 +11,7 @@ class TrajectoryPublisher(Node):
         super().__init__('trajectory_publisher')
         
         # Publisher
-        self.pose_publisher = self.create_publisher(Pose, '/hand_pose', 10)
+        self.pose_publisher = self.create_publisher(PoseStamped, '/hand_pose', 10)
         self.trajectory_status_publisher = self.create_publisher(Bool, '/trajectory_completed', 10)
         self.current_waypoint_publisher = self.create_publisher(Int32, '/current_waypoint', 10)
         
@@ -51,10 +51,10 @@ class TrajectoryPublisher(Node):
         
         # x축을 따라 이동하는 20cm 단위 직선 궤적들
         base_y = -0.  # y 좌표 고정
-        base_z = 0.9  # z 좌표 고정
+        base_z = 1.3  # z 좌표 고정
         
         # x축 범위: 0.5 → 2.5 (총 2.0m를 20cm 단위로 분할)
-        x_positions = np.arange(2.0, 2.6, 0.05)  # [0.5, 0.7, 0.9, ..., 2.5]
+        x_positions = np.arange(1.0, 0.0, -0.1)  # [0.5, 0.7, 0.9, ..., 2.5]
         
         self.trajectories = []
         
@@ -85,16 +85,19 @@ class TrajectoryPublisher(Node):
         if len(self.trajectories) > 0:
             first_waypoint = self.trajectories[0]
             
+            # PoseStamped 메시지 생성
+            pose_msg = PoseStamped()
+            pose_msg.header.stamp = self.get_clock().now().to_msg()
+            pose_msg.header.frame_id = "world"  # 또는 적절한 프레임 ID
             # Pose 메시지 생성
-            pose_msg = Pose()
-            pose_msg.position.x = float(first_waypoint['position'][0])
-            pose_msg.position.y = float(first_waypoint['position'][1])
-            pose_msg.position.z = float(first_waypoint['position'][2])
+            pose_msg.pose.position.x = float(first_waypoint['position'][0])
+            pose_msg.pose.position.y = float(first_waypoint['position'][1])
+            pose_msg.pose.position.z = float(first_waypoint['position'][2])
             
-            pose_msg.orientation.x = float(first_waypoint['orientation'][0])
-            pose_msg.orientation.y = float(first_waypoint['orientation'][1])
-            pose_msg.orientation.z = float(first_waypoint['orientation'][2])
-            pose_msg.orientation.w = float(first_waypoint['orientation'][3])
+            pose_msg.pose.orientation.x = float(first_waypoint['orientation'][0])
+            pose_msg.pose.orientation.y = float(first_waypoint['orientation'][1])
+            pose_msg.pose.orientation.z = float(first_waypoint['orientation'][2])
+            pose_msg.pose.orientation.w = float(first_waypoint['orientation'][3])
             
             # 발행
             self.pose_publisher.publish(pose_msg)
@@ -181,16 +184,18 @@ class TrajectoryPublisher(Node):
         current_waypoint = self.trajectories[self.current_trajectory]
         
         # Pose 메시지 생성
-        pose_msg = Pose()
-        pose_msg.position.x = float(current_waypoint['position'][0])
-        pose_msg.position.y = float(current_waypoint['position'][1])
-        pose_msg.position.z = float(current_waypoint['position'][2])
+        pose_msg = PoseStamped()
+        pose_msg.header.stamp = self.get_clock().now().to_msg()
+        pose_msg.header.frame_id = "world"  # 또는 적절한 프레임 ID
+        pose_msg.pose.position.x = float(current_waypoint['position'][0])
+        pose_msg.pose.position.y = float(current_waypoint['position'][1])
+        pose_msg.pose.position.z = float(current_waypoint['position'][2])
         
         # Orientation 설정
-        pose_msg.orientation.x = float(current_waypoint['orientation'][0])
-        pose_msg.orientation.y = float(current_waypoint['orientation'][1])
-        pose_msg.orientation.z = float(current_waypoint['orientation'][2])
-        pose_msg.orientation.w = float(current_waypoint['orientation'][3])
+        pose_msg.pose.orientation.x = float(current_waypoint['orientation'][0])
+        pose_msg.pose.orientation.y = float(current_waypoint['orientation'][1])
+        pose_msg.pose.orientation.z = float(current_waypoint['orientation'][2])
+        pose_msg.pose.orientation.w = float(current_waypoint['orientation'][3])
         
         # 발행
         self.pose_publisher.publish(pose_msg)

@@ -11,7 +11,7 @@ import time
 import sys
 
 class URJointPositionController:
-    def __init__(self, robot_ip='192.160.0.4'):
+    def __init__(self, robot_ip='192.160.0.102'):
         """
         UR 로봇 조인트 위치 제어기 초기화
         
