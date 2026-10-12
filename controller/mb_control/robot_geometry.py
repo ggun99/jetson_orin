@@ -115,13 +115,16 @@ def _dh_transform(a, alpha, d, theta):
 
 
 def get_ur5e_fk_chain_manual(q_arm):
+    # UR5 DH parameters (standard)
+    a = [0.0, -0.42500, -0.39225, 0.0, 0.0, 0.0]
+    alpha = [np.pi/2, 0.0, 0.0, np.pi/2, -np.pi/2, 0.0]
+    d = [0.1625, 0.0, 0.0, 0.1333, 0.0997, 0.0996]
+    # ensure vector
     q = np.asarray(q_arm, dtype=float).reshape(-1)
+    q[0] #+= np.pi  # UR5e base joint offset
+    # pad q to 6 with zeros if shorter
     q_pad = np.zeros(6, dtype=float)
     q_pad[:q.size] = q
-
-    a = [0.0, -0.42500, -0.39225, 0.0, 0.0, 0.0]
-    alpha = [np.pi / 2, 0.0, 0.0, np.pi / 2, -np.pi / 2, 0.0]
-    d = [0.089159, 0.0, 0.0, 0.10915, 0.09465, 0.0823]
 
     transforms = [np.eye(4)]
     T_acc = np.eye(4)

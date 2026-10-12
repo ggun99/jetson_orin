@@ -511,7 +511,7 @@ class QP_mbcontorller(Node):
                 print("Invalid rotation matrix detected. Normalizing...")
                 U, _, Vt = np.linalg.svd(self.rotation_matrix)
                 rotation_matrix_normalized = U @ Vt
-                T_bd[:3, :3] = rotation_matrix_normalized
+                T_sd[:3, :3] = rotation_matrix_normalized
 
 
             T_sd[0, 3] = self.human_position[0] 
