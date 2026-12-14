@@ -11,14 +11,16 @@ import numpy as np
 import rtde_control
 import rtde_receive
 import cvxpy as cp
+from sensor_msgs.msg import PointCloud
 
 import rclpy
 from rclpy.node import Node 
-from geometry_msgs.msg import Twist, Pose, PoseArray
+from geometry_msgs.msg import Twist, Pose, PoseArray, PoseStamped
 from sensor_msgs.msg import JointState
 
 import time
 from std_msgs.msg import Bool, Int32
+from butter import RealtimeButterworthFilter
 
 from tf2_ros import StaticTransformBroadcaster
 from geometry_msgs.msg import TransformStamped
@@ -26,16 +28,16 @@ from geometry_msgs.msg import TransformStamped
 class QP_mbcontorller(Node):
     def __init__(self):
         super().__init__('mbcontroller')
-        self.ROBOT_IP = '192.160.0.4'
+        self.ROBOT_IP = '192.160.0.102'
         # RTDE 수신 객체 생성
         self.rtde_r = rtde_receive.RTDEReceiveInterface(self.ROBOT_IP)
         # RTDE Control Interface 초기화
         self.rtde_c = rtde_control.RTDEControlInterface(self.ROBOT_IP)
         self.ur5e_robot = rtb.models.UR5()
         self.n_dof = 8 # base(2) + arm(6)
-        self.base_position = self.create_subscription(Pose, '/mobile_base/pose', self.set_base_position, 10)
-        self.cable_position = self.create_subscription(PoseArray, '/cable_points', self.set_cable_positions, 10)
-        self.human_position = self.create_subscription(Pose, '/hand_pose', self.set_human_position, 10)
+        self.base_position = self.create_subscription(PoseStamped, '/robot/pose', self.set_base_position, 10)
+        self.cable_position = self.create_subscription(PointCloud, '/pointcloud', self.set_cable_positions, 10)
+        self.human_position = self.create_subscription(PoseStamped, '/hand_pose', self.set_human_position, 10)
         self.eta = 1
         self.qdlim = np.array([0.3]*8)
         self.qdlim[:1] = 0.1  # 베이스 조인트 속도 제한
@@ -77,6 +79,7 @@ class QP_mbcontorller(Node):
             Bool, '/trajectory_completed', self.trajectory_completed_callback, 10)
         self.current_waypoint_sub = self.create_subscription(
             Int32, '/current_waypoint', self.current_waypoint_callback, 10)
+        self.cable_filter = [RealtimeButterworthFilter(order=1, cutoff=3.0, fs=15.0), RealtimeButterworthFilter(order=1, cutoff=10.0, fs=30.0), RealtimeButterworthFilter(order=1, cutoff=10.0, fs=30.0)]
         
         # 궤적 추종 상태 변수 (수정됨)
         self.target_reached_threshold = 0.10  # 10cm 이내면 도달로 판단
@@ -288,48 +291,35 @@ class QP_mbcontorller(Node):
         return np.array(collision_points_world), num_mobile, num_mani
 
     def set_base_position(self, msg):
-        self.base_position = [msg.position.x,
-                            msg.position.y,
-                            msg.position.z]
-        self.get_logger().info(f"Base position updated: {self.base_position}")
+        self.base_position = [msg.pose.position.x,
+                            msg.pose.position.y,
+                            msg.pose.position.z]
+        # self.get_logger().info(f"Base position updated: {self.base_position}")
         self.base_quaternion = [
-                    msg.orientation.x,
-                    msg.orientation.y,
-                    msg.orientation.z,
-                    msg.orientation.w
+                    msg.pose.orientation.x,
+                    msg.pose.orientation.y,
+                    msg.pose.orientation.z,
+                    msg.pose.orientation.w
                 ]
         
     def set_human_position(self, msg):
-        self.human_position = [msg.position.x, 
-                               msg.position.y, 
-                               msg.position.z]
+        self.human_position = [msg.pose.position.x, 
+                               msg.pose.position.y, 
+                               msg.pose.position.z]
         
     def set_cable_positions(self, msg):
-        self.cable_points = [
-            (pose.position.x, pose.position.y, pose.position.z)
-            for pose in msg.poses
-        ]
-        # self.points_between
-    # def set_positions(self, msg):
-    #     """
-    #     Set the positions of the rigid bodies from the message.
-    #     This function is called when a new message is received on the '/rigid_bodies' topic.
-    #     """
-    #     # 이름 확인해서 넣는걸로 
-        
-    #     self.obstacles_positions = [pose.position.x, 
-    #                             pose.position.y, 
-    #                             pose.position.z]
-    #     self.points_between = [
-    #                             (marker.translation.x, marker.translation.y, marker.translation.z)
-    #                             for marker in markers
-    #                         ]
-    
-    
-    #     self.robot_collision_check = [
-    #         (marker.translation.x, marker.translation.y, marker.translation.z)
-    #         for marker in markers
-    #     ]
+            self.cable_points = []
+            data = msg.points
+            len_data = len(data)
+            for i in range(len_data):
+                filtered = [
+                    f.update(v) for f, v in zip(self.cable_filter,
+                                            [data[i].x,
+                                                data[i].y,
+                                                data[i].z])
+                ]
+                filtered = np.array(filtered, dtype=float)
+                self.cable_points.append(filtered)
 
     def joint_velocity_damper(self, 
             ps: float = 0.05,
@@ -478,18 +468,24 @@ class QP_mbcontorller(Node):
         self.q[1] = 0.0 
         self.q[2:] = current_joint_positions  # UR5e 조인트 위치
 
-        if self.base_position is None or self.base_quaternion is None:
+        if self.base_position is None or self.base_quaternion is None or self.human_position is None:
+            print(f"Base position{self.base_position}, Base quaternion{self.base_quaternion}, Human position{self.human_position}")
+            print("Base position or quaternion not set yet. Skipping QP computation.")
             return 
         # print('base_position', self.base_position)
         # print('base_quaternion', self.base_quaternion)
         # 동적으로 로봇 충돌 점들 계산
         self.robot_collision_check, num_mobile, num_mani = self.compute_dynamic_robot_collision_points()
-        xform_pose = list(self.robot_collision_check)
+        xform_pose = []
+        for p in self.robot_collision_check:
+            xform_pose.append(np.array(p))
+
         num_cable = len(self.cable_points)
         if num_cable == 0:
             pass
         else: 
-            xform_pose.append(self.cable_points)
+            for p in self.cable_points:
+                    xform_pose.append(np.array(p))
 
         
         
@@ -585,51 +581,7 @@ class QP_mbcontorller(Node):
                 print(f"   현재 EE: ({current_ee_position[0]:.3f}, {current_ee_position[1]:.3f}, {current_ee_position[2]:.3f})")
                 print(f"   목표 위치: ({self.human_position[0]:.3f}, {self.human_position[1]:.3f}, {self.human_position[2]:.3f})")
                 print(
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
+
                     f"   거리: {distance_to_target*1000:.1f}mm (임계값: {self.target_reached_threshold*1000:.0f}mm)")
                 print(f"   웨이포인트: {self.current_waypoint_id}")
                 print(f"   도달상태: {self.target_reached}")
@@ -654,6 +606,8 @@ class QP_mbcontorller(Node):
 
         # robot_target_position을 엔드 이펙터 좌표계로 변환
         robot_target_position_homogeneous = np.append(self.human_position, 1)  # 동차 좌표로 확장
+        print("robot_target_position_homogeneous:", robot_target_position_homogeneous)
+        print("T_e:", T_e)
         robot_target_position_local = np.linalg.inv(T_e) @ robot_target_position_homogeneous
         robot_target_position_local = robot_target_position_local[:3]  # 3차원으로 변환
 
@@ -809,7 +763,7 @@ class QP_mbcontorller(Node):
                     
             else:  # UR5e joints + cable points
                 
-                J_mb_arm_v = np.hstack([np.zeros((3, i - num_mobile + 2)), J_a_e[:3, i - num_mobile + 2: ]])
+                J_mb_arm_v = np.hstack([np.zeros((3, i - num_mobile + 2)), J_a_e[:3, 5: ]])
                 J_p_v = J_p[:3, :]
                 print('J_mb_arm_v', J_mb_arm_v.shape)
                 print('J_p_v', J_p_v.shape)

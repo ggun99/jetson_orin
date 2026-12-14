@@ -2,6 +2,7 @@
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import PoseStamped, Pose
 from std_msgs.msg import Bool, Int32
 import time
@@ -12,8 +13,14 @@ class TrajectoryPublisher(Node):
         
         # Publisher
         self.pose_publisher = self.create_publisher(PoseStamped, '/hand_pose', 10)
-        self.trajectory_status_publisher = self.create_publisher(Bool, '/trajectory_completed', 10)
-        self.current_waypoint_publisher = self.create_publisher(Int32, '/current_waypoint', 10)
+        latched_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.trajectory_status_publisher = self.create_publisher(Bool, '/trajectory_completed', latched_qos)
+        self.current_waypoint_publisher = self.create_publisher(Int32, '/current_waypoint', latched_qos)
         
         # Subscriber - 외부 트리거만 받음
         self.next_waypoint_sub = self.create_subscription(
@@ -39,6 +46,11 @@ class TrajectoryPublisher(Node):
         # 첫 번째 목표 발행
         print("📍 첫 번째 웨이포인트 발행 준비...")
         self.publish_current_waypoint()
+
+        # 시작 시에는 전체 궤적 미완료 상태를 명시적으로 알림
+        initial_status_msg = Bool()
+        initial_status_msg.data = False
+        self.trajectory_status_publisher.publish(initial_status_msg)
         
         # 타이머 (50Hz) - 현재 목표만 계속 발행
         self.timer = self.create_timer(0.02, self.publish_current_target)
@@ -50,11 +62,11 @@ class TrajectoryPublisher(Node):
         """20cm 단위 직선 궤적들 정의"""
         
         # x축을 따라 이동하는 20cm 단위 직선 궤적들
-        base_y = -0.  # y 좌표 고정
+        base_y = 0.34  # y 좌표 고정
         base_z = 1.3  # z 좌표 고정
         
         # x축 범위: 0.5 → 2.5 (총 2.0m를 20cm 단위로 분할)
-        x_positions = np.arange(1.0, 0.0, -0.1)  # [0.5, 0.7, 0.9, ..., 2.5]
+        x_positions = np.arange(0.0, 1.0, 0.1)  # [0.5, 0.7, 0.9, ..., 2.5]
         
         self.trajectories = []
         
@@ -162,9 +174,9 @@ class TrajectoryPublisher(Node):
             # 새 웨이포인트 정보 발행
             self.publish_current_waypoint()
             
-            # 완료 상태 발행
+            # 아직 전체 완료가 아니므로 False 발행
             completion_msg = Bool()
-            completion_msg.data = True
+            completion_msg.data = False
             self.trajectory_status_publisher.publish(completion_msg)
             
             self.waiting_for_robot = True  # 다시 로봇 도달 대기

@@ -29,7 +29,7 @@ from geometry_msgs.msg import TransformStamped
 class QP_mbcontorller(Node):
     def __init__(self):
         super().__init__('mbcontroller')
-        self.ROBOT_IP = '192.160.0.4'
+        self.ROBOT_IP = '192.160.0.102'
         # RTDE 수신 객체 생성
         self.rtde_r = rtde_receive.RTDEReceiveInterface(self.ROBOT_IP)
         # RTDE Control Interface 초기화

@@ -18,7 +18,7 @@ import os
 
 import rclpy
 from rclpy.node import Node 
-from geometry_msgs.msg import Twist, Pose, PoseStamped
+from geometry_msgs.msg import Twist, Pose, PoseStamped, Point
 from sensor_msgs.msg import PointCloud
 from builtin_interfaces.msg import Duration
 from sensor_msgs.msg import JointState
@@ -26,7 +26,6 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 import time
 from std_msgs.msg import Bool, Int32
-
 from tf2_ros import TransformBroadcaster
 from geometry_msgs.msg import TransformStamped
 from butter import RealtimeButterworthFilter
@@ -63,28 +62,28 @@ class QP_mbcontorller(Node):
         self.n_dof = 8 # base(2) + arm(6)
         self.base_position = self.create_subscription(PoseStamped, '/robot/pose', self.set_base_position, 10)
         self.cable_position = self.create_subscription(PointCloud, '/pointcloud', self.set_cable_positions, 10)
-        self.target_position = self.create_subscription(PoseStamped, '/target/pose', self.set_target_position, 10)
+        self.target_position = self.create_subscription(PoseStamped, '/hand/pose', self.set_target_position, 10)
         self.obstacles_sub = self.create_subscription(PoseStamped, '/obstacle/pose', self.set_obstacle_position, 10)
         
         self.Target_Pose_Pub = Target_Pose_Pub()
 
         self.eta = 1
         self.qdlim = np.array([0.15]*8)
-        self.qdlim[:1] = 0.05  # 베이스 조인트 속도 제한
+        self.qdlim[:1] = 0.1  # 베이스 조인트 속도 제한
         self.qdlim[1] = 0.05
         self.qlim = np.array([[-np.inf, -np.inf, -3.14159265, -3.14159265, -3.14159265, -3.14159265, -3.14159265, -3.14159265],
                                [ np.inf, np.inf, 3.14159265,  3.14159265,  3.14159265,  3.14159265,  3.14159265,  3.14159265]])
         self.H_desired = None
         # collision avoidance parameters
         self.d_safe = 0.1
-        self.d_influence = 1.5
+        self.d_influence = 1.
         self.current_joint_positions = None
         self.q = None
         # self.num_points = 10
-        self.obstacle_radius = 0.25
+        self.obstacle_radius = 0.3
         self.lambda_max = 0.32
         self.dt = 0.05
-        self.create_timer(0.05, self.QP_real)  # 20Hz
+        self.create_timer(0.1, self.QP_real)  # 20Hz
         self.scout_publisher = self.create_publisher(Twist, '/cmd_vel', 10)
         # self.ur5e_publisher = self.create_publisher(JointState, 'ur5e_vel', 10)
         self.tf_broadcaster = TransformBroadcaster(self)
@@ -109,8 +108,9 @@ class QP_mbcontorller(Node):
         # RViz markers for mobile base and manipulator collision points
         self.marker_pub = self.create_publisher(MarkerArray, '/robot_collision_markers', 10)
         # publish markers at 10 Hz
-        self.create_timer(0.1, self.publish_collision_markers)
-
+        # self.create_timer(0.1, self.publish_collision_markers)
+        self.g_vec_pub = self.create_publisher(Marker, '/g_vec_marker', 10)
+        
         self.target_position = None
         self.target_quaternion = None
         self.obstacles_positions= None
@@ -119,18 +119,18 @@ class QP_mbcontorller(Node):
         # self.robot_collision_check= []
         self.lambda_h_a_param = 0.3
         self.w1 = 1.0
-        self.w2 = 1.0
-        self.w3 = 0.0
-        self.w4 = 0.2
+        self.w2 = 1.5
+        self.w3 = 0.5
+        self.w4 = 2.0
         self.ur5e_link_points = get_ur5e_link_points()
         self.mobile_base_points = get_mobile_base_points()
         self.ur5e_frame_correction = get_ur5e_frame_correction()
         self.ur5e_link_names = get_ur5e_link_names()
         self.cable_points = []
-        # self.obstacles_positions = np.array([[1.25,4.0, 1.]])
         
         # 궤적 추종 상태 변수 (수정됨)
-        self.target_reached_threshold = 0.05  # 10cm 이내면 도달로 판단
+        self.target_reached_threshold = 0.1  # 10cm 이내면 도달로 판단
+        self.hand_reached_threshold = 0.3  # 30cm 이내면 도달로 판단
         self.target_reached = False
         self.current_waypoint_id = 0
         self.last_target_position = None  # 이전 목표 위치 저장
@@ -157,30 +157,31 @@ class QP_mbcontorller(Node):
         self.problem_t = []
         self.entire_t = []
 
-        self.target_threshold = 1.5  # 목표 위치 도달 판단 기준 (5cm)
-        self.target = np.array([0.9, 0.0, 0.5])  # 초기 목표 위치 설정
+        self.target_threshold = 1.5  # 타겟 궤적 생성 기준 (1.5m)
+        self.target_sub = self.create_subscription(PoseStamped, 'target/pose', self.target_callback, 10)
+        self.target = None #np.array([5.0, 5.0, 0.5])  # 초기 목표 위치 설정
         self.gen_traj_bool = False
         self.generated = False
         self.current_pose_id = 0
         # self.waypoint_pub = self.create_publisher(Bool, '/next_waypoint_trigger', 10)
         print("🎯 사람 추종 시스템 초기화 완료")
 
-    def publish_collision_markers(self):
+    def publish_collision_markers(self, poses, num_mobile, cable_points=None):
         """Publish mobile_base_points and ur5e_link_points as MarkerArray in 'world' frame."""
         try:
-            pts_world, num_mobile, num_mani = self.compute_dynamic_robot_collision_points()
+            pts_world = poses
             if pts_world is None or len(pts_world) == 0:
-                return
-            # print(f'num_mobile : {num_mobile}, num_mani : {num_mani}')
+                pts_world = []
+
+            cable_points = cable_points if cable_points is not None else getattr(self, 'cable_points', [])
             ma = MarkerArray()
             now = self.get_clock().now().to_msg()
             lifetime = Duration(sec=0, nanosec=200_000_000)  # 0.2s
             scale = 0.05
 
             # mobile base points: first num_mobile entries (blue)
-            for i in range(num_mobile):
+            for i in range(min(num_mobile, len(pts_world))):
                 p = pts_world[i]
-                # print(f'p : {p}')
                 m = Marker()
                 m.header.stamp = now
                 m.header.frame_id = 'world'
@@ -203,9 +204,9 @@ class QP_mbcontorller(Node):
                 ma.markers.append(m)
 
             # manipulator points: remaining entries (green)
-            for j, idx in enumerate(range(num_mobile, len(pts_world))):
+            manip_start = min(num_mobile, len(pts_world))
+            for j, idx in enumerate(range(manip_start, len(pts_world))):
                 p = pts_world[idx]
-                # print(f'p : {p}')
                 m = Marker()
                 m.header.stamp = now
                 m.header.frame_id = 'world'
@@ -227,12 +228,37 @@ class QP_mbcontorller(Node):
                 m.lifetime = lifetime
                 ma.markers.append(m)
 
-            # publish
-            self.marker_pub.publish(ma)
+            # cable points: separate namespace to inspect alignment independently
+            for j, p in enumerate(cable_points):
+                m = Marker()
+                m.header.stamp = now
+                m.header.frame_id = 'world'
+                m.ns = 'cable_points'
+                m.id = j
+                m.type = Marker.SPHERE
+                m.action = Marker.ADD
+                m.pose.position.x = float(p[0])
+                m.pose.position.y = float(p[1])
+                m.pose.position.z = float(p[2])
+                m.pose.orientation.w = 1.0
+                m.scale.x = scale * 0.7
+                m.scale.y = scale * 0.7
+                m.scale.z = scale * 0.7
+                m.color.r = 1.0
+                m.color.g = 0.5
+                m.color.b = 0.0
+                m.color.a = 0.9
+                m.lifetime = lifetime
+                ma.markers.append(m)
+
+            if len(ma.markers) > 0:
+                self.marker_pub.publish(ma)
         except Exception as e:
-            # keep node robust
             self.get_logger().warn(f"publish_collision_markers failed: {e}")
 
+    def target_callback(self, msg):
+        self.target = np.array([msg.pose.position.x, msg.pose.position.y, msg.pose.position.z])
+      
     def compute_dynamic_robot_collision_points(self):
         """현재 로봇 상태에서 모든 충돌 검사 점들의 월드 좌표 계산"""
         
@@ -330,16 +356,9 @@ class QP_mbcontorller(Node):
     def set_cable_positions(self, msg):
         self.cable_points = []
         data = msg.points
-        len_data = len(data)
-        for i in range(len_data):
-            filtered = [
-                f.update(v) for f, v in zip(self.cable_filter,
-                                        [data[i].x,
-                                            data[i].y,
-                                            data[i].z])
-            ]
-            filtered = np.array(filtered, dtype=float)
-            self.cable_points.append(filtered)
+        for point in data:
+            raw_point = np.array([point.x, point.y, point.z], dtype=float)
+            self.cable_points.append(raw_point)
         
     def set_obstacle_position(self, msg):
         if self.base_position is None:
@@ -404,6 +423,37 @@ class QP_mbcontorller(Node):
         tfmsg.transform.rotation.w = quat[3]
         self.tf_broadcaster.sendTransform(tfmsg)
 
+    def publish_vector(self, ee_pose, g_vec):
+        marker = Marker()
+        
+        # 1. 헤더 설정 (기준이 되는 좌표계와 타임스탬프)
+        marker.header.frame_id = "world"  # 기준 프레임 (예: base_link, omap 등)
+        marker.header.stamp = self.get_clock().now().to_msg()
+        
+        marker.ns = "vector_ns"
+        marker.id = 0
+        marker.type = Marker.ARROW
+        marker.action = Marker.ADD
+
+        # 2. 벡터의 시작점과 끝점 설정 (가장 직관적인 방법)
+        start_point = Point(x=ee_pose[0], y=ee_pose[1], z=ee_pose[2])  # 벡터의 시작 위치 (예: 로봇 중심)
+        end_point = Point(x=ee_pose[0] + g_vec[0], y=ee_pose[1] + g_vec[1], z=ee_pose[2] + g_vec[2])    # 벡터의 방향과 크기가 반영된 끝점
+        marker.points = [start_point, end_point]
+
+        # 3. 화살표 두께 및 크기 설정 (scale.x: 몸통 지름, scale.y: 머리 지름, scale.z: 머리 길이)
+        marker.scale.x = 0.03  # 몸통 두께
+        marker.scale.y = 0.06  # 화살표 머리 지름
+        marker.scale.z = 0.08  # 화살표 머리 길이
+
+        # 4. 색상 설정 (RGBA, 0.0 ~ 1.0 사이 값)
+        marker.color.r = 1.0  # 빨강
+        marker.color.g = 0.0  # 초록
+        marker.color.b = 0.0  # 파랑
+        marker.color.a = 1.0  # 투명도 (불투명: 1.0)
+
+        # 퍼블리쉬 수행
+        self.g_vec_pub.publish(marker)
+
     def QP_real(self):
         entire_start_t = time.time()
         t_start = self.rtde_c.initPeriod()
@@ -419,10 +469,18 @@ class QP_mbcontorller(Node):
         if self.base_position is None or self.base_quaternion is None:
             print("⚠️ Base position or quaternion not received yet. Skipping this iteration.")
             return 
+        if self.target is None:
+            print("⚠️ Target position not received yet. Skipping this iteration.")
+            return
         
         # 동적으로 로봇 충돌 점들 계산
         
         robot_collision_check, num_mobile, num_mani = self.compute_dynamic_robot_collision_points()
+        self.publish_collision_markers(robot_collision_check, num_mobile)
+
+        if len(self.cable_points) > 0:
+            self.publish_collision_markers([], 0, cable_points=self.cable_points)
+
         xform_pose = []
         for p in robot_collision_check:
             xform_pose.append(np.array(p))
@@ -510,13 +568,43 @@ class QP_mbcontorller(Node):
         if self.ee_rotation == False:
             self.rotation_matrix = T_cur[:3, :3]    
             self.ee_rotation = True
-
+        # self.target_position = (self.target_position + T_cur[:3, 3]) / 2.0  # 현재 위치와 목표 위치의 중간값으로 설정
         # 로봇의 목표 위치 설정
         T_sd = np.eye(4)
         if self.gen_traj_bool == False:
-            T_sd_qua = self.target_quaternion
-            self.rotation_matrix = R.from_quat(T_sd_qua).as_matrix()
-            T_sd[:3, :3] = self.rotation_matrix #T_ee[:3,:3] #self.rotation_matrix # T_er[:3, :3]  # 회전 행렬은 단위 행렬로 설정
+            # self.rotation_matrix = T_cur[:3, :3]
+            # 1. X축 정의 (타겟 방향)
+            sd_x_vec = self.target_position - T_cur[:3, 3]
+            norm_x = np.linalg.norm(sd_x_vec)
+            if norm_x < 1e-6:
+                # 현재 위치와 타겟 위치가 완전히 겹치는 경우 예외 처리
+                return
+            sd_x_vec /= norm_x
+
+            # 2. 참조 Z축 정의 (베이스의 z축 방향)
+            sd_z_vec = T_sb[:3, 2]
+
+            # 3. 평행 예외 처리 (X축과 참조 Z축이 일직선상에 있으면 외적이 0이 되므로 대체 축 사용)
+            dot_val = np.abs(np.dot(sd_x_vec, sd_z_vec))
+            if dot_val > 0.99:
+                # X축과 평행하지 않은 임의의 대체 벡터 사용 (예: 월드 Y축 또는 Z축)
+                sd_z_vec = np.array([0.0, 1.0, 0.0]) if np.abs(sd_x_vec[1]) < 0.9 else np.array([0.0, 0.0, 1.0])
+
+            # 4. Y축 계산 (Z와 X의 외적) 및 정규화
+            sd_y_vec = np.cross(sd_z_vec, sd_x_vec)
+            norm_y = np.linalg.norm(sd_y_vec)
+            if norm_y < 1e-6:
+                sd_y_vec = np.array([0.0, 1.0, 0.0])
+            else:
+                sd_y_vec /= norm_y
+
+            # 5. Z축 재직교화 (X와 Y의 외적) 및 정규화
+            sd_z_vec = np.cross(sd_x_vec, sd_y_vec)
+            sd_z_vec /= np.linalg.norm(sd_z_vec)
+
+            # 6. 회전 행렬 생성 및 변환 행렬에 할당
+            self.rotation_matrix = np.column_stack((sd_x_vec, sd_y_vec, sd_z_vec))
+            T_sd[:3, :3] = self.rotation_matrix
             det = np.linalg.det(self.rotation_matrix)
             orthogonality_check = np.allclose(self.rotation_matrix.T @ self.rotation_matrix, np.eye(3))
 
@@ -529,9 +617,16 @@ class QP_mbcontorller(Node):
             target_pos = np.array(self.target_position)
             self.Target_Pose_Pub.target_pose_update(target_pos)
             self.Target_Pose_Pub.path_publisher_callback()
-            target_next = self.Target_Pose_Pub.q_next
-            print("Target Next Position:", target_next)
-            # trj = self.Target_Pose_Pub.pred_con.traj
+            # target_next = self.Target_Pose_Pub.q_next
+            # print(f"ee_pos: {self.Target_Pose_Pub.ee_pos}, ee_vel: {self.Target_Pose_Pub.ee_vel}, target_next: {target_next}")
+            traj = self.Target_Pose_Pub.pred_con.traj
+            if traj is not None:
+                # print("traj shape:", np.shape(traj))
+                traj_num = np.shape(traj)[1]
+                target_next = traj[0][traj_num//2]
+                # print("traj:", traj)
+            else:
+                target_next = self.target_position
             if target_next is None:
                 print("No trajectory generated. Skipping this iteration.")
                 return
@@ -683,6 +778,7 @@ class QP_mbcontorller(Node):
         # 초기화
         weighted_g_vec = np.zeros(3)  # 가중치가 적용된 방향 벡터의 합
         total_weight = 0.0  # 총 가중치
+        # print(f"robot_collision_check: {robot_collision_check},num_mobile: {num_mobile}, xform_pose: {xform_pose}")        
         for i , pose in enumerate(xform_pose) :
 
             distance, index, g_vec_ = self.get_nearest_obstacle_distance(pose, self.obstacles_positions[:, :3], self.obstacle_radius)
@@ -707,7 +803,8 @@ class QP_mbcontorller(Node):
         # print('min_dist:', min_dist)
         g_vec = g_vec_list[min_index]
         g_vec /= np.linalg.norm(g_vec)
-        
+        self.publish_vector(xform_pose[min_index], g_vec)
+
         link1_len = (num_mobile + len(self.ur5e_link_points['shoulder']))
         link2_len = (link1_len + len(self.ur5e_link_points['upper_arm']))
         link3_len = (link2_len + len(self.ur5e_link_points['forearm']))
@@ -718,7 +815,7 @@ class QP_mbcontorller(Node):
         for i , pose in enumerate(xform_pose) :    
                 if i < num_mobile:  # mobile base wheels
 
-                    d_dot = (g_vec) @ J_mb_v   # 장애물 피하는 방향으로의 자코비안
+                    d_dot = (-g_vec) @ J_mb_v   # 장애물 피하는 방향으로의 자코비안
                     
                     A[i, :8] = d_dot 
                     A[i, 8:] = np.zeros((1, 6)) 
@@ -747,7 +844,7 @@ class QP_mbcontorller(Node):
                     else : 
                         J_mb_arm_v = np.hstack([np.zeros((3, 7)), J_a_e[:3, 5:]])
 
-                    d_dot = (g_vec) @ J_mb_arm_v
+                    d_dot = (-g_vec) @ J_mb_arm_v
 
                     A[i, :8] = d_dot
                     A[i, 8:] = np.zeros((1, 6)) 
@@ -770,7 +867,7 @@ class QP_mbcontorller(Node):
             θε = atan2(bTe[1, -1], bTe[0, -1])
             # print(f"θε: {θε}")
             C2 = np.zeros(self.n_dof + 6)
-            C2[0] = -5. * θε
+            C2[0] = -0.5 * θε
         except:
             # print('nonono')
             C2 = np.zeros(self.n_dof + 6)
@@ -828,7 +925,7 @@ class QP_mbcontorller(Node):
 
         prob_start_t = time.time()
         prob = cp.Problem(objective, constraints)
-        prob.solve(solver=cp.CLARABEL, verbose=False)
+        prob.solve(solver=cp.CLARABEL, warm_start=True, verbose=False)
         prob_end_t = time.time()
         
         prob_solve_t = prob_end_t - prob_start_t
@@ -866,14 +963,14 @@ class QP_mbcontorller(Node):
         except Exception as e:
             # don't break control loop if logging fails
             print(f"Objective logging failed: {e}")
-
-        if et < self.target_reached_threshold:
+        error_hand = np.linalg.norm(T_cur[:3, 3] - self.target_position)
+        if error_hand < self.hand_reached_threshold:
             qd = qd[: self.n_dof]
             qd = 0 * qd
 
 
         
-        # print('qd: ', qd[:8])
+        print('qd: ', qd[:2])
 
         wc, vc = qd[0], qd[1]  # 베이스 속도
         qdc = qd[2:8]
@@ -882,15 +979,11 @@ class QP_mbcontorller(Node):
         twist = Twist()
         twist.linear.x = vc
         twist.angular.z = wc
-        # self.scout_publisher.publish(twist)
+        self.scout_publisher.publish(twist)
 
         # moving arm
-        # self.rtde_c.speedJ(qdc, 0.2, self.dt)
-        # self.rtde_c.waitPeriod(t_start)
-
-        # joint_vel = JointState()
-        # joint_vel.velocity = qd[2:]
-        # self.ur5e_publisher.publish(joint_vel)
+        self.rtde_c.speedJ(qdc, 0.2, self.dt)
+        self.rtde_c.waitPeriod(t_start)
 
         entire_end_t = time.time()
         entire_elap_t = entire_end_t - entire_start_t
@@ -898,16 +991,11 @@ class QP_mbcontorller(Node):
 
 
     def plot_objective_time_series(self, save_path=None, show_plot=False):
-        """Plot objective value over time and stacked C1..C4 contributions.
-           x axis = elapsed time (s). Stacked area shows contributions of C1..C4,
-           overlay Q-term and total objective as lines.
-        """
+        """Plot objective value and C1..C4, Q-term components on a single shared axis."""
         try:
             if len(self.obj_timestamps) == 0:
                 print("No objective history to plot.")
                 return
-            # save_dir = "/home/nvidia/geon/robotics/jetson_orin/controller/mb_control/hand_trajectories_plots"
-            # os.makedirs(save_dir, exist_ok=True)
             
             ts = np.array(self.obj_timestamps)
             c1 = np.array(self.obj_C1)
@@ -917,50 +1005,40 @@ class QP_mbcontorller(Node):
             qterm = np.array(self.obj_Qterm)
             total = np.array(self.obj_total)
 
-            # stacked contributions (positive/negative handled by stacking absolute sign but keep sign)
-            contributions = np.vstack([c1, c2, c3, c4])
-
-            plt.switch_backend('Agg')  # safe when no display
+            plt.switch_backend('Agg')  # 헤드리스 환경 안전 장치
 
             fig, ax = plt.subplots(figsize=(10, 6))
 
-            # stacked area for C parts
-            labels = ['C1·x', 'C2·x', 'C3·x', 'C4·x']
-            colors = ['#ffd700', '#ffa07a', '#87cefa', '#90ee90']
-            # stackplot expects sequences of shape (n_series, n_points)
-            ax.stackplot(ts, contributions, labels=labels, colors=colors, alpha=0.8)
+            # C1 ~ C4 구성 요소 선 그래프
+            ax.plot(ts, c1, color='#ffd700', linewidth=1.5, label='C_m·x')
+            ax.plot(ts, c2, color='#ffa07a', linewidth=1.5, label='C_o·x')
+            ax.plot(ts, c3, color='#87cefa', linewidth=1.5, label='C_c·x')
+            ax.plot(ts, c4, color='#90ee90', linewidth=1.5, label='C_h·x')
 
-            # overlay Q-term and total objective
-            ax.plot(ts, qterm, color='k', linestyle='--', linewidth=1.5, label='0.5 x^T Q x')
-            ax.plot(ts, total, color='r', linestyle='-', linewidth=2, label='Total objective')
+            # Q-term 및 Total 목적함수 (더 눈에 띄게 스타일링)
+            ax.plot(ts, qterm, color='#666666', linestyle='--', linewidth=1.5, label='0.5 x^T Q x')
+            ax.plot(ts, total, color='r', linestyle='-', linewidth=2.5, label='Total Objective')
 
-            # also plot cumulative sums requested: c1, c1+c2, c1+c2+c3, c1+c2+c3+c4
-            # cum1 = c1
-            # cum2 = c1 + c2
-            # cum3 = c1 + c2 + c3
-            # cum4 = c1 + c2 + c3 + c4
-            # ax.plot(ts, cum1, color='#b8860b', linestyle=':', linewidth=1, label='C1')
-            # ax.plot(ts, cum2, color='#ff7f50', linestyle=':', linewidth=1, label='C1+C2')
-            # ax.plot(ts, cum3, color='#4682b4', linestyle=':', linewidth=1, label='C1+C2+C3')
-            # ax.plot(ts, cum4, color='#2e8b57', linestyle=':', linewidth=1, label='C1+C2+C3+C4')
+            # 기준선 0 표시 (음수/양수 파악 용이)
+            ax.axhline(0, color='black', linestyle=':', linewidth=0.8, alpha=0.6)
 
             ax.set_xlabel('Time (s)')
-            ax.set_ylabel('Objective value (scalar)')
-            ax.set_title('QP objective and decomposition over time')
-            ax.legend(loc='upper right')
+            ax.set_ylabel('Objective Value (Cost)')
+            ax.set_title('QP Objective and Component Comparison (Shared Axis)')
+            ax.legend(loc='upper right', framealpha=0.9)
             ax.grid(alpha=0.3)
 
             plt.tight_layout()
 
             if save_path is None:
-                # default save location near script
-                save_path = os.path.expanduser(f'/home/nvidia/geon/robotics/jetson_orin/controller/mb_control/hand_trajectories_plots/objective_time_series_{int(time.time())}.png')
+                timestamp = time.strftime("%Y%m%d_%H%M%S")
+                save_path = os.path.expanduser(f'/home/nvidia/geon/robotics/jetson_orin/controller/mb_control/hand_trajectories_plots/objective_time_series_{timestamp}.png')
+            
             plt.savefig(save_path, dpi=200)
             plt.close(fig)
 
             print(f"Objective plot saved: {save_path}")
             if show_plot:
-                # attempt to open using default viewer (may not be available in headless env)
                 try:
                     from subprocess import Popen
                     Popen(['xdg-open', save_path])
@@ -1277,7 +1355,7 @@ if __name__ == '__main__':
         # cleanup은 rclpy.ok()가 참일 때만 실행합니다.
         if rclpy.ok():
             print("✨ ROS 2 종료 정리 시작...")
-            # node.cleanup_and_plot() # 단 한번 저장
+            node.cleanup_and_plot() # 단 한번 저장
             node.destroy_node()
             rclpy.shutdown()
         else:

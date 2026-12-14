@@ -95,7 +95,6 @@ class QP_mbcontorller(Node):
         self.create_timer(0.1, self.publish_collision_markers)
 
         self.human_position = None
-        self.obstacles_positions= np.array([[5.,5.0,0.5]])
         self.points_between= None
         self.base_quaternion= None
         # self.robot_collision_check= []
@@ -109,7 +108,6 @@ class QP_mbcontorller(Node):
         self.ur5e_frame_correction = np.eye(4)
         self.ur5e_frame_correction[:3, :3] = R.from_euler('z', np.pi).as_matrix()
         self.cable_points = []
-        # self.obstacles_positions = np.array([[1.25,4.0, 1.]])
         
         # 궤적 추종 상태 변수 (수정됨)
         self.target_reached_threshold = 0.05  # 10cm 이내면 도달로 판단
@@ -820,10 +818,9 @@ class QP_mbcontorller(Node):
             T_bd[:3, :3] = rotation_matrix_normalized
 
 
-        T_sd[0, 3] = self.human_position[0] 
-        T_sd[1, 3] = self.human_position[1] 
-        T_sd[2, 3] = self.human_position[2] 
-        
+        T_sd[0, 3] = (self.human_position[0] + T_cur[0, 3])/2
+        T_sd[1, 3] = (self.human_position[1] + T_cur[1, 3])/2
+        T_sd[2, 3] = (self.human_position[2] + T_cur[2, 3])/2
         self.desired_trajectory['x'].append(T_sd[0, 3])
         self.desired_trajectory['y'].append(T_sd[1, 3])
         self.desired_trajectory['timestamps'].append(current_time)
@@ -1080,7 +1077,7 @@ class QP_mbcontorller(Node):
 
         prob_start_t = time.time()
         prob = cp.Problem(objective, constraints)
-        prob.solve(solver=cp.ECOS, verbose=False)
+        prob.solve(solver=cp.OSQP,warm_start=True, verbose=False)
         prob_end_t = time.time()
         
         prob_solve_t = prob_end_t - prob_start_t
@@ -1134,13 +1131,14 @@ class QP_mbcontorller(Node):
         twist = Twist()
         twist.linear.x = vc
         twist.angular.z = wc
-        self.scout_publisher.publish(twist)
+        # self.scout_publisher.publish(twist)
 
         # moving arm
-        self.rtde_c.speedJ(qdc, 0.2, self.dt)
-        self.rtde_c.waitPeriod(t_start)
+        # self.rtde_c.speedJ(qdc, 0.2, self.dt)
+        # self.rtde_c.waitPeriod(t_start)
 
         # joint_vel = JointState()
+        # joint_vel.velocity = [float(v) for v in qd[2:8]]
         # joint_vel.velocity = qd[2:]
         # self.ur5e_publisher.publish(joint_vel)
 

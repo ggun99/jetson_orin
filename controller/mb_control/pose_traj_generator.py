@@ -5,7 +5,7 @@ import numpy as np
 class TrajectoryGenerator:
     """Trajectory generation for the robot's end-effector."""
 
-    def __init__(self, start_pose, duration, num_points, human_position=None, target_pose=None):
+    def __init__(self, start_pose, duration, num_points, human_pose=None, target_pose=None):
         start_pose_arr = np.asarray(start_pose, dtype=float)
         if start_pose_arr.shape == (4, 4):
             self.start_pose = start_pose_arr[:3, 3]
@@ -17,13 +17,13 @@ class TrajectoryGenerator:
             )
         self.duration = duration
         self.num_points = num_points
-        if human_position is None:
-            raise ValueError("human_position must be provided.")
-        self.human_position = np.array(human_position)
+        if human_pose is None:
+            raise ValueError("human_pose must be provided.")
+        self.human_position = np.array(human_pose)
         if target_pose is None:
             raise ValueError("target_pose must be provided.")
         self.target_pose = np.array([0.6, 0.5, 0.5]) if target_pose is None else np.array(target_pose)
-        self.safe_distance = 0.2  # Minimum safe distance from the target pose
+        self.safe_distance = 0.8  # Minimum safe distance from the target pose
 
     @staticmethod
     def _normalize(vector):
@@ -83,10 +83,21 @@ class TrajectoryGenerator:
         # 중심과 외부점 사이 거리
         D = np.linalg.norm(v)
 
-        # 접선이 존재하는지 확인
+        # 원 내부에 외부점이 있으면 원 위의 가까운 지점을 접점으로 사용
         if D < radius:
-            raise ValueError("외부점이 원 내부에 있습니다.")
+            if np.isclose(D, 0.0):
+                # 중심점과 정확히 일치하면 로봇 방향을 기준으로 원주 위의 한 점을 사용
+                robot_direction = self.start_pose[:2] - C
+                if np.linalg.norm(robot_direction) > 1e-8:
+                    e = self._normalize(robot_direction)
+                else:
+                    e = np.array([1.0, 0.0])
+                return C + radius * e
 
+            e = v / D
+            return C + radius * e
+
+        # 접선이 존재하는지 확인
         if np.isclose(D, radius):
             # 외부점이 원 위에 있는 경우 접점이 하나
             return H, H
@@ -405,4 +416,3 @@ if __name__ == "__main__":
 
     traj_gen = TrajectoryGenerator(start_pose, duration, num_points, human_position, target_pose)
     traj_gen.main()
-    
